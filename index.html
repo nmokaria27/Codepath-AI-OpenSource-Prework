@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MMORPG Client - World View</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <canvas id="gameCanvas" aria-label="Game world canvas">Your browser does not support HTML5 Canvas.</canvas>
+
+  <script>
+    'use strict';
+
+    // Canvas and rendering setup
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+
+    // World image (2048x2048 recommended)
+    const worldImage = new Image();
+    worldImage.src = './world.jpg';
+    let worldReady = false;
+    if (worldImage.complete && worldImage.naturalWidth && worldImage.naturalHeight) {
+      worldReady = true;
+    } else {
+      worldImage.addEventListener('load', () => { worldReady = true; updateCameraTarget(); cameraSnapNext = true; render(); });
+    }
+
+    // Camera points to the top-left of the world by default
+    const camera = { x: 0, y: 0 };
+    const cameraTarget = { x: 0, y: 0 };
+    let cameraSnapNext = true;
+    const CAMERA_EASE = 0.15; // 0..1, higher is snappier
+
+    // Game/client state
+    const state = {
+      socket: null,
+      myId: null,
+      players: {},
+      avatars: {}, // meta from server
+      myAvatarName: null,
+      myFrames: { north: [], south: [], east: [], west: [] },
+      avatarCache: {}, // avatarName -> { north: Image[], south: Image[], east: Image[], west: Image[] }
+      nameplateStyles: {}, // avatarName -> { bg, text, stroke }
+      error: null,
+    };
+
+    const WS_URL = 'wss://codepath-mmorg.onrender.com';
+
+    function clamp(v, min, max) {
+      if (max < min) return min;
+      return Math.max(min, Math.min(max, v));
+    }
+
+    function resizeCanvas() {
+      // Match canvas backing store to CSS pixels of the viewport
+      const width = window.innerWidth;
+      const height = window.innerHeight;
+      canvas.width = width;
+      canvas.height = height;
+      updateCameraTarget();
+      cameraSnapNext = true; // snap after resize to avoid large delayed pans
+      render();
+    }
+
+    function updateCameraTarget() {
+      if (!state.myId) return;
+      if (!worldImage.naturalWidth || !worldImage.naturalHeight) return;
+
+      const p = state.players[state.myId];
+      if (!p) return;
+
+      const worldW = worldImage.naturalWidth;
+      const worldH = worldImage.naturalHeight;
+
+      const desiredX = p.x - canvas.width / 2;
+      const desiredY = p.y - canvas.height / 2;
+
+      cameraTarget.x = clamp(desiredX, 0, Math.max(0, worldW - canvas.width));
+      cameraTarget.y = clamp(desiredY, 0, Math.max(0, worldH - canvas.height));
+    }
+
+    function loadImage(src) {
+      const img = new Image();
+      img.src = src;
+      return img;
+    }
+
+    // --- Colored nameplates helpers ---
+    function hashStringToHue(str) {
+      let h = 2166136261 >>> 0; // FNV-like hash
+      for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return h % 360;
+    }
+
+    function getNameplateStyleForAvatar(avatarName) {
+      if (!avatarName) avatarName = 'default';
+      if (state.nameplateStyles[avatarName]) return state.nameplateStyles[avatarName];
+      const hue = hashStringToHue(String(avatarName));
+      const bg = `hsla(${hue}, 70%, 45%, 0.72)`;
+      const text = '#ffffff';
+      const stroke = 'rgba(0,0,0,0.85)';
+      const style = { bg, text, stroke };
+      state.nameplateStyles[avatarName] = style;
+      return style;
+    }
+
+    function drawRoundedRectPath(ctx, x, y, w, h, r) {
+      const rr = Math.min(r, Math.min(w, h) / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + rr, y);
+      ctx.lineTo(x + w - rr, y);
+      ctx.arcTo(x + w, y, x + w, y + rr, rr);
+      ctx.lineTo(x + w, y + h - rr);
+      ctx.arcTo(x + w, y + h, x + w - rr, y + h, rr);
+      ctx.lineTo(x + rr, y + h);
+      ctx.arcTo(x, y + h, x, y + h - rr, rr);
+      ctx.lineTo(x, y + rr);
+      ctx.arcTo(x, y, x + rr, y, rr);
+      ctx.closePath();
+    }
+
+    function drawNameplate(ctx, label, centerX, bottomY, avatarName) {
+      if (!label) return;
+      const style = getNameplateStyleForAvatar(avatarName);
+      const font = '14px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+      ctx.font = font;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      const metrics = ctx.measureText(label);
+      const textW = Math.ceil(metrics.width);
+      const textH = Math.ceil((metrics.actualBoundingBoxAscent || 10) + (metrics.actualBoundingBoxDescent || 4));
+      const padX = 6, padY = 4, radius = 6;
+      const boxW = textW + padX * 2;
+      const boxH = textH + padY * 2;
+      const boxX = Math.round(centerX - boxW / 2);
+      const boxY = Math.round(bottomY - boxH);
+
+      // Background plate
+      drawRoundedRectPath(ctx, boxX, boxY, boxW, boxH, radius);
+      ctx.fillStyle = style.bg;
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+      ctx.stroke();
+
+      // Text
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = style.stroke;
+      ctx.fillStyle = style.text;
+      ctx.strokeText(label, centerX, bottomY - padY);
+      ctx.fillText(label, centerX, bottomY - padY);
+    }
+
+    function precomputeWestFor(frames) {
+      const eastFrames = frames.east || [];
+      frames.west = eastFrames.map(srcImg => {
+        const flipped = new Image();
+        function doFlip() {
+          if (!srcImg.naturalWidth || !srcImg.naturalHeight) return;
+          const off = document.createElement('canvas');
+          off.width = srcImg.naturalWidth;
+          off.height = srcImg.naturalHeight;
+          const octx = off.getContext('2d');
+          octx.translate(off.width, 0);
+          octx.scale(-1, 1);
+          octx.drawImage(srcImg, 0, 0);
+          flipped.src = off.toDataURL();
+        }
+        if (srcImg.complete && srcImg.naturalWidth) {
+          doFlip();
+        } else {
+          srcImg.addEventListener('load', () => { doFlip(); render(); }, { once: true });
+        }
+        flipped.addEventListener('load', render);
+        return flipped;
+      });
+    }
+
+    function buildFramesForAvatarFromMeta(meta) {
+      const frames = { north: [], south: [], east: [], west: [] };
+      const dirs = ['north', 'south', 'east'];
+      for (const dir of dirs) {
+        const arr = (meta.frames && meta.frames[dir]) ? meta.frames[dir] : [];
+        frames[dir] = arr.map(src => {
+          const img = loadImage(src);
+          img.addEventListener('load', render);
+          return img;
+        });
+      }
+      precomputeWestFor(frames);
+      return frames;
+    }
+
+    function ensureFramesForAvatar(avatarName, providedMeta) {
+      if (!avatarName) return null;
+      if (state.avatarCache[avatarName]) return state.avatarCache[avatarName];
+      const meta = providedMeta || state.avatars[avatarName];
+      if (!meta) return null;
+      const frames = buildFramesForAvatarFromMeta(meta);
+      state.avatarCache[avatarName] = frames;
+      return frames;
+    }
+
+    function getFrameForPlayer(p) {
+      const facing = (p.facing || 'south').toLowerCase();
+      const avatarName = p.avatar;
+      const frames = ensureFramesForAvatar(avatarName);
+      if (!frames) return null;
+      let dir = facing;
+      if (!frames[dir] || frames[dir].length === 0) {
+        // Fallbacks
+        dir = (dir === 'west') ? 'east' : 'south';
+      }
+      const arr = frames[dir] || [];
+      const idx = clamp((p.animationFrame || 0), 0, Math.max(0, arr.length - 1));
+      return arr[idx] || null;
+    }
+
+    function generateWestFrames() {
+      const eastFrames = state.myFrames.east || [];
+      state.myFrames.west = eastFrames.map(srcImg => {
+        if (!srcImg.naturalWidth || !srcImg.naturalHeight) return new Image();
+        const off = document.createElement('canvas');
+        off.width = srcImg.naturalWidth;
+        off.height = srcImg.naturalHeight;
+        const octx = off.getContext('2d');
+        octx.translate(off.width, 0);
+        octx.scale(-1, 1);
+        octx.drawImage(srcImg, 0, 0);
+        const flipped = new Image();
+        flipped.src = off.toDataURL();
+        return flipped;
+      });
+    }
+
+    function buildMyAvatarFrames() {
+      const my = state.players[state.myId];
+      if (!my) return;
+      state.myAvatarName = my.avatar;
+      const meta = state.avatars[state.myAvatarName];
+      if (!meta || !meta.frames) return;
+
+      const dirs = ['north', 'south', 'east'];
+      for (const dir of dirs) {
+        const arr = meta.frames[dir] || [];
+        state.myFrames[dir] = arr.map(src => {
+          const img = loadImage(src);
+          img.addEventListener('load', render);
+          return img;
+        });
+      }
+      // Precompute west by flipping east frames to avoid per-draw transforms
+      const eastFrames = state.myFrames.east || [];
+      state.myFrames.west = eastFrames.map(srcImg => {
+        if (!srcImg.naturalWidth || !srcImg.naturalHeight) {
+          const placeholder = new Image();
+          srcImg.addEventListener('load', () => { generateWestFrames(); render(); }, { once: true });
+          return placeholder;
+        }
+        const off = document.createElement('canvas');
+        off.width = srcImg.naturalWidth;
+        off.height = srcImg.naturalHeight;
+        const octx = off.getContext('2d');
+        octx.translate(off.width, 0);
+        octx.scale(-1, 1);
+        octx.drawImage(srcImg, 0, 0);
+        const flipped = new Image();
+        flipped.src = off.toDataURL();
+        flipped.addEventListener('load', render);
+        return flipped;
+      });
+    }
+
+    function currentMyFrame() {
+      const p = state.players[state.myId];
+      if (!p) return null;
+      const facing = (p.facing || 'south').toLowerCase();
+      const frames = state.myFrames[facing] || [];
+      const idx = clamp((p.animationFrame || 0), 0, frames.length - 1);
+      return frames[idx] || null;
+    }
+
+    function connect() {
+      state.socket = new WebSocket(WS_URL);
+      state.socket.addEventListener('open', () => {
+        state.socket.send(JSON.stringify({ action: 'join_game', username: 'Tim' }));
+      });
+      state.socket.addEventListener('message', (ev) => {
+        let data;
+        try { data = JSON.parse(ev.data); } catch (e) { return; }
+
+        if (data.action === 'join_game') {
+          if (data.success) {
+            state.myId = data.playerId;
+            state.players = data.players || {};
+            state.avatars = data.avatars || {};
+            // Ensure frames for all avatars currently in use
+            for (const id in state.players) {
+              const pl = state.players[id];
+              ensureFramesForAvatar(pl.avatar);
+            }
+            // Set my avatar and frames reference
+            state.myAvatarName = state.players[state.myId] && state.players[state.myId].avatar;
+            const myFrames = ensureFramesForAvatar(state.myAvatarName);
+            if (myFrames) state.myFrames = myFrames;
+            updateCameraTarget();
+            cameraSnapNext = true;
+            render();
+          } else {
+            state.error = data.error || 'Join failed';
+            render();
+          }
+        } else if (data.action === 'players_moved') {
+          if (data.players) {
+            for (const id in data.players) {
+              state.players[id] = data.players[id];
+              const pl = state.players[id];
+              if (pl && pl.avatar) ensureFramesForAvatar(pl.avatar);
+            }
+            updateCameraTarget();
+            render();
+          }
+        } else if (data.action === 'player_left') {
+          if (data.playerId && state.players[data.playerId]) {
+            delete state.players[data.playerId];
+            render();
+          }
+        } else if (data.action === 'player_joined') {
+          if (data.player) {
+            state.players[data.player.id] = data.player;
+          }
+          if (data.avatar && data.avatar.name) {
+            state.avatars[data.avatar.name] = data.avatar;
+            ensureFramesForAvatar(data.avatar.name, data.avatar);
+          }
+          render();
+        }
+      });
+      state.socket.addEventListener('close', () => {
+        clearHeldAndStop();
+        // Optional: add reconnection later
+      });
+      state.socket.addEventListener('error', () => {
+        state.error = 'WebSocket error';
+        render();
+      });
+    }
+
+    // --- Arrow key input handling ---
+    const heldArrows = new Set();
+
+    function keyToDirection(key) {
+      switch (key) {
+        case 'ArrowUp': return 'up';
+        case 'ArrowDown': return 'down';
+        case 'ArrowLeft': return 'left';
+        case 'ArrowRight': return 'right';
+        default: return null;
+      }
+    }
+
+    function isSocketOpen() {
+      return state.socket && state.socket.readyState === WebSocket.OPEN;
+    }
+
+    function sendMove(direction) {
+      if (!isSocketOpen()) return;
+      state.socket.send(JSON.stringify({ action: 'move', direction }));
+    }
+
+    function sendStop() {
+      if (!isSocketOpen()) return;
+      state.socket.send(JSON.stringify({ action: 'stop' }));
+    }
+
+    function clearHeldAndStop() {
+      if (heldArrows.size > 0) {
+        heldArrows.clear();
+        sendStop();
+      }
+    }
+
+    window.addEventListener('keydown', (e) => {
+      const dir = keyToDirection(e.key);
+      if (!dir) return;
+      // Avoid browser scrolling with arrow keys
+      e.preventDefault();
+      // Track as held for stop detection, but do NOT suppress repeats
+      heldArrows.add(dir);
+      // One move per keydown event (including repeats)
+      sendMove(dir);
+    });
+
+    window.addEventListener('keyup', (e) => {
+      const dir = keyToDirection(e.key);
+      if (!dir) return;
+      e.preventDefault();
+      heldArrows.delete(dir);
+      if (heldArrows.size === 0) {
+        sendStop();
+      }
+    });
+
+    window.addEventListener('blur', clearHeldAndStop);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) clearHeldAndStop();
+    });
+
+    function render() {
+      // Clear and paint background in case the viewport exceeds world dimensions
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#0f0f0f';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      if (!worldReady || !worldImage.naturalWidth || !worldImage.naturalHeight) return;
+
+      const sx = Math.max(0, Math.min(camera.x, worldImage.naturalWidth));
+      const sy = Math.max(0, Math.min(camera.y, worldImage.naturalHeight));
+      const sWidth = Math.max(0, Math.min(canvas.width, worldImage.naturalWidth - sx));
+      const sHeight = Math.max(0, Math.min(canvas.height, worldImage.naturalHeight - sy));
+
+      // Draw without scaling: source width == destination width, source height == destination height
+      if (sWidth > 0 && sHeight > 0) {
+        ctx.drawImage(worldImage, sx, sy, sWidth, sHeight, 0, 0, sWidth, sHeight);
+      }
+
+      if (state.error) {
+        ctx.fillStyle = '#ff6666';
+        ctx.font = '16px system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillText('Error: ' + state.error, 12, 24);
+        return;
+      }
+
+      // Draw all players with labels (sorted by y for simple depth)
+      const allPlayers = Object.values(state.players || {});
+      allPlayers.sort((a, b) => a.y - b.y);
+      for (const p of allPlayers) {
+        const frame = getFrameForPlayer(p);
+        if (!frame || !frame.complete || !frame.naturalWidth || !frame.naturalHeight) continue;
+
+        const screenX = p.x - camera.x;
+        const screenY = p.y - camera.y;
+        const drawX = Math.round(screenX - frame.naturalWidth / 2);
+        const drawY = Math.round(screenY - frame.naturalHeight);
+
+        // Simple culling
+        if (drawX > canvas.width || drawY > canvas.height) continue;
+        if (drawX + frame.naturalWidth < 0 || drawY + frame.naturalHeight < 0) continue;
+
+        ctx.drawImage(frame, drawX, drawY);
+
+        // Username nameplate above the sprite
+        const isMe = p.id === state.myId;
+        const label = p.username || (isMe ? 'Tim' : '');
+        if (label) {
+          const textBottomY = drawY - 6;
+          drawNameplate(ctx, label, Math.round(screenX), textBottomY, p.avatar);
+        }
+      }
+    }
+
+    // --- Camera easing loop ---
+    function animate() {
+      requestAnimationFrame(animate);
+      if (!worldReady) return;
+
+      let moved = false;
+      if (cameraSnapNext) {
+        camera.x = cameraTarget.x;
+        camera.y = cameraTarget.y;
+        cameraSnapNext = false;
+        moved = true;
+      } else {
+        const dx = cameraTarget.x - camera.x;
+        const dy = cameraTarget.y - camera.y;
+        if (Math.abs(dx) > 0.1 || Math.abs(dy) > 0.1) {
+          camera.x += dx * CAMERA_EASE;
+          camera.y += dy * CAMERA_EASE;
+          moved = true;
+        }
+      }
+
+      if (moved) render();
+    }
+
+    // Initialize on load and keep in sync on resize
+    window.addEventListener('load', () => {
+      resizeCanvas();
+      connect();
+      requestAnimationFrame(animate);
+    });
+    window.addEventListener('resize', resizeCanvas);
+  </script>
+</body>
+</html>

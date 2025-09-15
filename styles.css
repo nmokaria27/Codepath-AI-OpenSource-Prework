@@ -1,0 +1,17 @@
+/* Page takes full viewport, no scrollbars */
+html, body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: #0f0f0f; /* fallback background beyond world image */
+  overflow: hidden; /* prevent scrollbars while canvas fills viewport */
+}
+
+/* Canvas fills the browser window */
+#gameCanvas {
+  display: block; /* remove inline-gap */
+  width: 100vw;
+  height: 100vh;
+  /* No scaling is applied by JS by matching canvas width/height to viewport size */
+}
